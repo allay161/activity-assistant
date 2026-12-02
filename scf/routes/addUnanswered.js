@@ -53,18 +53,20 @@ async function semanticallyDuplicate(question, candidates) {
   return { duplicate: false, matched: '', index: 0 };
 }
 
-router.post('/add-unanswered', async (req, res) => {
-  const { question } = req.body;
-  if (!question || !String(question).trim()) {
-    return res.status(400).json({ success: false, error: 'question 必填' });
-  }
-  const q = String(question).trim();
+/**
+ * 记录一条未解答问题：语义去重后写入飞书问题表。
+ * 抽成函数供 /api/add-unanswered 路由与 /api/chat 后端自动记录共用，
+ * 避免两处逻辑分叉。返回 {success, duplicate, matched, data, error}
+ */
+async function recordQuestion(question) {
+  const q = String(question || '').trim();
+  if (!q) return { success: false, error: 'question 必填' };
 
   let token;
   try {
     token = await getTenantToken();
   } catch (e) {
-    return res.status(500).json({ success: false, error: '飞书鉴权失败: ' + e.message });
+    return { success: false, error: '飞书鉴权失败: ' + e.message };
   }
 
   // ========== 语义去重（异常时 fail-open：照常写入，绝不因去重服务故障丢问题） ==========
@@ -89,12 +91,12 @@ router.post('/add-unanswered', async (req, res) => {
 
   if (dedup.duplicate) {
     // 语义重复：不新增记录，避免老师端堆积同一问题的不同说法
-    return res.json({
+    return {
       success: true,
       duplicate: true,
       matched: dedup.matched,
       message: '该问题与已有未解决问题语义相同，已跳过重复记录'
-    });
+    };
   }
 
   // ========== 正常写入 ==========
@@ -117,10 +119,20 @@ router.post('/add-unanswered', async (req, res) => {
       }
     );
     const data = await feishuRes.json();
-    return res.json({ success: data.code === 0, duplicate: false, data });
+    return { success: data.code === 0, duplicate: false, data };
   } catch (e) {
-    return res.status(500).json({ success: false, error: e.message });
+    return { success: false, error: e.message };
   }
+}
+
+router.post('/add-unanswered', async (req, res) => {
+  const r = await recordQuestion(req.body && req.body.question);
+  if (r.error) {
+    const status = r.error === 'question 必填' ? 400 : 500;
+    return res.status(status).json({ success: false, error: r.error });
+  }
+  return res.json(r);
 });
 
 module.exports = router;
+module.exports.recordQuestion = recordQuestion;

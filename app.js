@@ -22,10 +22,6 @@ const API_URL = 'https://dashscope.aliyuncs.com/api/v1/apps/' + APP_ID + '/compl
 // 老师端固定口令（结项验收阶段使用；二期接入学校统一身份认证后废弃）
 const TEACHER_PASSCODE = 'whu2026';
 
-// 任务1 的写入责任方开关（联调实测：智能体回复"已记录"但没写飞书问题表，
-// 所以写库必须由前端负责，此开关保持 true）
-const ENABLE_FRONTEND_UNANSWERED_RECORD = true;
-
 // ---------- 通用 ----------
 /**
  * 显示 #toast 轻提示，2 秒后隐藏。
@@ -231,22 +227,24 @@ function teacherHeaders() {
 }
 
 /**
- * 按配置选择后端代理或百炼直连并返回回复文本；错误交给调用方处理。
+ * 按配置选择后端代理或百炼直连，返回 {text, duplicate, recorded}。
+ * 「未解答问题」的写入与语义去重已下沉到后端 /api/chat，前端只消费结果，
+ * 不再重复请求 /api/add-unanswered，避免刚提问就弹出"已有同学提交"的误导提示。
  */
-async function callAgent(prompt) {
+async function callAgent(prompt, source) {
   // 分支一：走后端代理（USE_PROXY_CHAT = true），Key 只存在服务端
   if (USE_PROXY_CHAT) {
     const res = await fetch(BASE_URL + '/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: prompt })
+      body: JSON.stringify({ prompt: prompt, source: source || 'chat' })
     });
     const data = await res.json();
-    // 真实后端返回 {success, text}；同时兼容约定过的 {reply}
+    // 真实后端返回 {success, text, recorded, duplicate}；同时兼容约定过的 {reply}
     if (data && data.success === false) throw new Error(data.error || '后端返回失败');
     const reply = data && (data.reply || data.text);
     if (!reply) throw new Error((data && data.error) || '后端未返回 reply/text');
-    return reply;
+    return { text: reply, duplicate: !!(data && data.duplicate), recorded: !!(data && data.recorded) };
   }
 
   // 分支二：直连百炼。Key 还是占位值时给出可读提示
@@ -265,48 +263,18 @@ async function callAgent(prompt) {
     })
   });
   const data = await res.json();
-  return data?.output?.text
+  return {
+    text: data?.output?.text
       || data?.output?.choices?.[0]?.message?.content
-      || JSON.stringify(data);
-}
-
-// AI 回复含"已记录/稍后回复"时，把学生原话写入飞书未解答问题表。
-// 后端会做语义去重：若判定为重复，给出友好提示而不是重复提交。
-// 注：改造后 AI 识别到重复时会用"已有同学提问"话术，不含这两个词，通常不会走到这里；
-//    这里的 duplicate 提示是兜底（AI 漏判时由后端语义去重拦截）。
-/**
- * 满足开关和回复关键词条件时请求后端记录问题。
- * 会话中保留最近三个问题以减少重复请求；存储和跨用户去重依赖后端。
- */
-async function maybeRecordUnanswered(question, reply) {
-  if (!ENABLE_FRONTEND_UNANSWERED_RECORD) return;
-  if (!reply || (!reply.includes('已记录') && !reply.includes('稍后回复'))) return;
-
-  // 会话内精确去重：只减少无谓请求，真正的跨用户去重在后端
-  const RECENT_KEY = 'recentUnanswered';
-  let recent = [];
-  try { recent = JSON.parse(sessionStorage.getItem(RECENT_KEY) || '[]'); } catch (e) { recent = []; }
-  if (!Array.isArray(recent)) recent = [];
-  if (recent.indexOf(question) !== -1) return;
-  recent.push(question);
-  sessionStorage.setItem(RECENT_KEY, JSON.stringify(recent.slice(-3)));
-
-  try {
-    const res = await fetch(BASE_URL + '/api/add-unanswered', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question: question })
-    });
-    const data = await res.json();
-    if (data && data.duplicate) {
-      toast('该问题已有同学提交，老师会统一回复');
-    }
-  } catch (e) { /* 落库失败不打断对话，静默处理 */ }
+      || JSON.stringify(data),
+    duplicate: false,
+    recorded: false
+  };
 }
 
 // 真正的发送逻辑。传入 text 则直接发送（快捷胶囊用）；不传则从输入框取。
 /**
- * 统一处理输入框和快捷问题：显示用户消息、请求回复、更新等待气泡和触发问题记录。
+ * 统一处理输入框和快捷问题：显示用户消息、请求回复、更新等待气泡。
  */
 async function sendMessage(text) {
   if (typeof text !== 'string') text = input.value.trim();
@@ -316,9 +284,9 @@ async function sendMessage(text) {
   input.value = '';
   const last = addThinkingMsg();
   try {
-    const reply = await callAgent(text);
-    last.textContent = reply;
-    maybeRecordUnanswered(text, reply);
+    const r = await callAgent(text, 'chat');
+    last.textContent = r.text;
+    if (r.duplicate) toast('该问题已有同学提交，老师会统一回复');
   } catch (e) {
     last.textContent = '请求失败：' + e.message;
   }
@@ -348,9 +316,9 @@ async function submitPreference() {
   addMsg(prompt, 'user');
   const last = addThinkingMsg();
   try {
-    const reply = await callAgent(prompt);
-    last.textContent = reply;
-    maybeRecordUnanswered(prompt, reply);
+    const r = await callAgent(prompt, 'recommend');
+    last.textContent = r.text;
+    // 推荐请求不是"未解答问题"，后端按 source=recommend 跳过写表，避免污染去重池
   } catch (e) {
     last.textContent = '请求失败：' + e.message;
   }
